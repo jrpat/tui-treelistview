@@ -3,8 +3,7 @@ use ratatui::prelude::Buffer;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{
-    Block, HighlightSpacing, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
-    Table, TableState, Widget,
+    Block, HighlightSpacing, Row, ScrollbarState, StatefulWidget, Table, TableState, Widget,
 };
 use smallvec::SmallVec;
 
@@ -289,6 +288,7 @@ where
         render_scrollbars(
             &layout,
             buffer,
+            &self.style,
             state.offset(),
             state.horizontal_offset(),
             state.projection().len(),
@@ -330,7 +330,7 @@ where
             let table_width = inner.width.saturating_sub(u16::from(vertical));
             let table_height = inner.height.saturating_sub(u16::from(horizontal));
             let rows_height = usize::from(table_height.saturating_sub(header_height));
-            let next_vertical = total_rows > rows_height;
+            let next_vertical = total_rows > rows_height && self.style.vertical_scrollbar.is_some();
             let column_viewport = table_width
                 .saturating_sub(selection_width)
                 .saturating_sub(spacing);
@@ -346,7 +346,8 @@ where
                 .max(table_width);
             let next_horizontal =
                 matches!(self.style.horizontal_scroll, TreeHorizontalScroll::Enabled)
-                    && virtual_width > table_width;
+                    && virtual_width > table_width
+                    && self.style.horizontal_scrollbar.is_some();
             if next_vertical == vertical && next_horizontal == horizontal {
                 break;
             }
@@ -502,21 +503,27 @@ fn blit_horizontal(
 fn render_scrollbars(
     layout: &RenderLayout,
     buffer: &mut Buffer,
+    style: &TreeListViewStyle<'_>,
     vertical_offset: usize,
     horizontal_offset: u16,
     total_rows: usize,
     viewport_height: usize,
 ) {
-    if let Some(area) = layout.vertical_scrollbar {
+    // `resolve_layout` only reserves a gutter when the matching scrollbar is
+    // configured, so a configured-`None` is already unreachable here; matching
+    // on both keeps layout and painting in step rather than relying on that.
+    if let Some(area) = layout.vertical_scrollbar
+        && let Some(scrollbar) = style.vertical_scrollbar.clone()
+    {
         let mut scrollbar_state =
             ScrollbarState::new(scrollbar_position_count(total_rows, viewport_height))
                 .position(vertical_offset)
                 .viewport_content_length(viewport_height);
-        Scrollbar::default()
-            .orientation(ScrollbarOrientation::VerticalRight)
-            .render(area, buffer, &mut scrollbar_state);
+        scrollbar.render(area, buffer, &mut scrollbar_state);
     }
-    if let Some(area) = layout.horizontal_scrollbar {
+    if let Some(area) = layout.horizontal_scrollbar
+        && let Some(scrollbar) = style.horizontal_scrollbar.clone()
+    {
         let viewport_width = layout.table.width as usize;
         let mut scrollbar_state = ScrollbarState::new(scrollbar_position_count(
             layout.virtual_width as usize,
@@ -524,9 +531,7 @@ fn render_scrollbars(
         ))
         .position(horizontal_offset as usize)
         .viewport_content_length(viewport_width);
-        Scrollbar::default()
-            .orientation(ScrollbarOrientation::HorizontalBottom)
-            .render(area, buffer, &mut scrollbar_state);
+        scrollbar.render(area, buffer, &mut scrollbar_state);
     }
 }
 

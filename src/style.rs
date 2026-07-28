@@ -1,6 +1,6 @@
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::Borders;
+use ratatui::widgets::{Borders, Scrollbar, ScrollbarOrientation};
 
 /// Policy for keeping the selection in the vertical viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +46,13 @@ pub struct TreeListViewStyle<'a> {
     pub row_rendering: TreeRowRendering,
     pub horizontal_scroll: TreeHorizontalScroll,
     pub scroll_policy: TreeScrollPolicy,
+    /// The scrollbar drawn down the right edge when the projection overflows
+    /// the viewport, or `None` to draw none and leave the column to the table.
+    pub vertical_scrollbar: Option<Scrollbar<'a>>,
+    /// The scrollbar drawn along the bottom edge when the columns overflow the
+    /// viewport, or `None` to draw none and leave the row to the table. Only
+    /// consulted when [`TreeHorizontalScroll::Enabled`].
+    pub horizontal_scrollbar: Option<Scrollbar<'a>>,
 }
 
 impl TreeListViewStyle<'_> {
@@ -79,6 +86,12 @@ impl Default for TreeListViewStyle<'_> {
             row_rendering: TreeRowRendering::Virtualized,
             horizontal_scroll: TreeHorizontalScroll::Enabled,
             scroll_policy: TreeScrollPolicy::KeepInView,
+            vertical_scrollbar: Some(
+                Scrollbar::default().orientation(ScrollbarOrientation::VerticalRight),
+            ),
+            horizontal_scrollbar: Some(
+                Scrollbar::default().orientation(ScrollbarOrientation::HorizontalBottom),
+            ),
         }
     }
 }

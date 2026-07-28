@@ -1,6 +1,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::widgets::{Cell, StatefulWidget};
+use ratatui::style::{Color, Style};
+use ratatui::widgets::{Cell, Scrollbar, StatefulWidget};
 use tui_treelistview::{
     ColumnDef, ColumnWidth, TreeChildren, TreeColumnSet, TreeHit, TreeHorizontalScroll,
     TreeLabelPrefix, TreeLabelProvider, TreeListView, TreeListViewState, TreeListViewStyle,
@@ -243,5 +244,103 @@ fn horizontal_scrollbar_reaches_the_end_at_the_maximum_offset() {
     assert_eq!(
         buffer.cell((11, 7)).map(ratatui::buffer::Cell::symbol),
         Some("►")
+    );
+}
+
+#[test]
+fn the_vertical_scrollbar_renders_with_the_configured_symbols_and_style() {
+    let model = Model::sample();
+    let query = TreeQuery::new();
+    let columns = columns(false);
+    let label = Label;
+    let mut state = TreeListViewState::new();
+    let _ = state.expand_all(&model);
+    let _ = state.ensure_projection(&model, &query);
+    let area = Rect::new(0, 0, 20, 4);
+    let mut buffer = Buffer::empty(area);
+    TreeListView::new(
+        &model,
+        &query,
+        &label,
+        &columns,
+        TreeListViewStyle {
+            vertical_scrollbar: Some(
+                Scrollbar::default()
+                    .thumb_symbol("┃")
+                    .track_symbol(Some("│"))
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .style(Style::default().fg(Color::DarkGray)),
+            ),
+            horizontal_scroll: TreeHorizontalScroll::Disabled,
+            ..TreeListViewStyle::borderless()
+        },
+    )
+    .render(area, &mut buffer, &mut state);
+
+    // The caps are gone, so row 0 is track or thumb rather than an arrow.
+    let column: Vec<&str> = (0..4)
+        .map(|y| {
+            buffer
+                .cell((19, y))
+                .map(ratatui::buffer::Cell::symbol)
+                .unwrap_or_default()
+        })
+        .collect();
+    assert!(
+        column.iter().all(|s| *s == "┃" || *s == "│"),
+        "unexpected scrollbar column: {column:?}"
+    );
+    assert!(column.contains(&"┃"), "no thumb drawn: {column:?}");
+    for y in 0..4 {
+        assert_eq!(
+            buffer.cell((19, y)).map(|cell| cell.fg),
+            Some(Color::DarkGray),
+            "scrollbar row {y} ignored the configured style"
+        );
+    }
+}
+
+#[test]
+fn a_hidden_vertical_scrollbar_gives_its_column_back_to_the_table() {
+    let model = Model::sample();
+    let query = TreeQuery::new();
+    let columns = columns(false);
+    let label = Label;
+    let mut state = TreeListViewState::new();
+    let _ = state.expand_all(&model);
+    let _ = state.ensure_projection(&model, &query);
+    let area = Rect::new(0, 0, 20, 4);
+    let mut buffer = Buffer::empty(area);
+    TreeListView::new(
+        &model,
+        &query,
+        &label,
+        &columns,
+        TreeListViewStyle {
+            vertical_scrollbar: None,
+            horizontal_scroll: TreeHorizontalScroll::Disabled,
+            ..TreeListViewStyle::borderless()
+        },
+    )
+    .render(area, &mut buffer, &mut state);
+
+    // The projection still overflows the viewport, but nothing is drawn in the
+    // gutter and the last column is now part of the table.
+    assert!(state.projection().len() > usize::from(area.height));
+    for y in 0..4 {
+        assert_ne!(
+            buffer.cell((19, y)).map(ratatui::buffer::Cell::symbol),
+            Some("║"),
+            "a scrollbar was drawn at row {y}"
+        );
+    }
+    assert_eq!(
+        state.hit_test(Position::new(19, 0)),
+        Some(TreeHit::Row {
+            id: 0,
+            index: 0,
+            column: Some(1),
+        })
     );
 }

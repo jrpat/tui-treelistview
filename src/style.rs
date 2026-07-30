@@ -1,4 +1,4 @@
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Borders;
 
@@ -39,6 +39,8 @@ pub struct TreeListViewStyle<'a> {
     pub partial_mark_style: Style,
     pub direct_match_style: Style,
     pub ancestor_match_style: Style,
+    pub empty_marker_label: &'a str,
+    pub empty_marker_style: Style,
     pub line_style: Style,
     pub highlight_symbol: &'a str,
     pub borders: Borders,
@@ -72,6 +74,8 @@ impl Default for TreeListViewStyle<'_> {
             partial_mark_style: Style::default(),
             direct_match_style: Style::default(),
             ancestor_match_style: Style::default(),
+            empty_marker_label: "(empty)",
+            empty_marker_style: Style::default().add_modifier(Modifier::DIM),
             line_style: Style::default(),
             highlight_symbol: ">> ",
             borders: Borders::ALL,

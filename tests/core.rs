@@ -1,8 +1,9 @@
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 use smallvec::smallvec;
 use tui_treelistview::{
-    ColumnDef, ColumnWidth, IndexedTree, IndexedTreeError, ProjectedNode, TreeAction,
+    ColumnDef, ColumnWidth, IndexedTree, IndexedTreeError, ProjectedNode, ProjectedRow, TreeAction,
     TreeChangeSet, TreeChildren, TreeColumnSet, TreeEditCommand, TreeEditor, TreeEvent,
     TreeExpansionState, TreeFilter, TreeFilterConfig, TreeIntent, TreeListViewSnapshot,
     TreeListViewState, TreeMarkState, TreeModel, TreeModelRef, TreeQuery, TreeRevision,
@@ -12,6 +13,7 @@ use tui_treelistview::{
 #[derive(Clone, Debug)]
 enum Children {
     Leaf,
+    Empty,
     Unloaded,
     Loading,
     Loaded(Vec<usize>),
@@ -72,6 +74,7 @@ impl TreeModel for TestTree {
     fn children(&self, id: Self::Id) -> TreeChildren<'_, Self::Id> {
         match &self.children[id] {
             Children::Leaf => TreeChildren::Leaf,
+            Children::Empty => TreeChildren::Empty,
             Children::Unloaded => TreeChildren::Unloaded,
             Children::Loading => TreeChildren::Loading,
             Children::Loaded(children) => TreeChildren::Loaded(children),
@@ -93,6 +96,18 @@ struct ExactMatch(usize);
 impl TreeFilter<TestTree> for ExactMatch {
     fn is_match(&self, _: &TestTree, id: usize) -> bool {
         id == self.0
+    }
+}
+
+struct CountingMatch {
+    calls: Cell<usize>,
+}
+
+impl TreeFilter<TestTree> for CountingMatch {
+    fn is_match(&self, _: &TestTree, id: usize) -> bool {
+        assert!(id < 2, "filter received a non-model row");
+        self.calls.set(self.calls.get().saturating_add(1));
+        id == 0
     }
 }
 
@@ -155,7 +170,7 @@ impl TreeEditor for EditableTree {
                         self.0.children[parent] = Children::Loaded(vec![child]);
                     }
                     Children::Loaded(children) => children.push(child),
-                    Children::Unloaded | Children::Loading => {
+                    Children::Empty | Children::Unloaded | Children::Loading => {
                         return Err("cannot create under an unloaded branch");
                     }
                 }
@@ -205,9 +220,205 @@ fn projection_supports_forests_and_hidden_roots() {
     let hidden = TreeQuery::new().with_root_visibility(TreeRootVisibility::Hidden);
     assert!(state.ensure_projection(&model, &hidden));
     assert_eq!(state.visible_ids().collect::<Vec<_>>(), [1, 3, 2, 5]);
-    let first = state.projection().nodes()[0];
+    let first = state.projection().rows()[0]
+        .node()
+        .expect("the first row is a model node");
     assert_eq!(first.parent(), Some(0));
     assert_eq!(first.level(), 0);
+}
+
+#[test]
+fn empty_is_an_explicit_branch_state() {
+    let empty = TreeChildren::<usize>::Empty;
+    assert!(empty.loaded_slice().is_empty());
+    assert!(empty.is_branch());
+
+    assert_eq!(TreeChildren::loaded(&[]), TreeChildren::<usize>::Leaf);
+    assert!(!TreeChildren::<usize>::Leaf.is_branch());
+}
+
+#[test]
+fn empty_projection_adds_a_marker_only_while_expanded() {
+    let model = TestTree {
+        roots: vec![0],
+        children: vec![Children::Empty],
+        revision: TreeRevision::INITIAL,
+    };
+    let query = TreeQuery::new();
+    let mut state = TreeListViewState::new();
+
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(state.visible_len(), 1);
+    let node = state.projection().rows()[0]
+        .node()
+        .expect("collapsed branch is a node");
+    assert_eq!(node.expansion(), TreeExpansionState::Collapsed);
+    assert_eq!(node.visible_child_count(), 0);
+
+    assert!(state.set_expanded(0, None, true));
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(state.visible_len(), 2);
+    assert_eq!(state.visible_ids().collect::<Vec<_>>(), [0]);
+    let marker = match state.projection().rows()[1] {
+        ProjectedRow::EmptyMarker(marker) => marker,
+        ProjectedRow::Node(_) => panic!("expanded empty branch needs a marker"),
+    };
+    assert_eq!(marker.parent(), 0);
+    assert_eq!(marker.parent_index(), 0);
+    assert_eq!(marker.level(), 1);
+    assert!(marker.is_last_sibling());
+
+    assert!(state.set_expanded(0, None, false));
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(state.visible_len(), 1);
+}
+
+#[test]
+fn navigation_and_direct_selection_skip_empty_markers() {
+    let model = TestTree {
+        roots: vec![0, 1],
+        children: vec![Children::Empty, Children::Leaf],
+        revision: TreeRevision::INITIAL,
+    };
+    let query = TreeQuery::new();
+    let mut state = TreeListViewState::new();
+    assert!(state.expand_all(&model));
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(state.visible_len(), 3);
+    assert_eq!(state.visible_ids().collect::<Vec<_>>(), [0, 1]);
+
+    assert!(state.select_first());
+    assert_eq!(state.selected_index(), Some(0));
+    assert!(!state.select_index(Some(1)));
+    assert_eq!(state.selected_index(), Some(0));
+    assert!(state.select_next());
+    assert_eq!(state.selected_id(), Some(1));
+    assert_eq!(state.selected_index(), Some(2));
+    assert!(state.select_prev());
+    assert_eq!(state.selected_id(), Some(0));
+    assert_eq!(state.selected_index(), Some(0));
+    assert!(!state.select_first_child());
+
+    assert!(state.select_relative(1));
+    assert_eq!(state.selected_index(), Some(2));
+    assert!(state.select_relative(-1));
+    assert_eq!(state.selected_index(), Some(0));
+    assert!(state.select_last());
+    assert_eq!(state.selected_index(), Some(2));
+}
+
+#[test]
+fn nearest_selection_fallback_never_selects_an_empty_marker() {
+    let mut model = TestTree {
+        roots: vec![0, 1],
+        children: vec![Children::Empty, Children::Leaf],
+        revision: TreeRevision::INITIAL,
+    };
+    let query = TreeQuery::new().with_selection_fallback(TreeSelectionFallback::Nearest);
+    let mut state = TreeListViewState::new();
+    assert!(state.expand_all(&model));
+    assert!(state.ensure_projection(&model, &query));
+    assert!(state.select_id(Some(1)));
+    assert_eq!(state.selected_index(), Some(2));
+
+    model.roots.retain(|id| *id != 1);
+    model.revision.advance();
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(state.selected_id(), Some(0));
+    assert_eq!(state.selected_index(), Some(0));
+}
+
+#[test]
+fn repeated_empty_nodes_get_occurrence_local_markers() {
+    let model = TestTree {
+        roots: vec![0],
+        children: vec![
+            Children::Loaded(vec![1, 2]),
+            Children::Loaded(vec![3]),
+            Children::Loaded(vec![3]),
+            Children::Empty,
+        ],
+        revision: TreeRevision::INITIAL,
+    };
+    let query = TreeQuery::new();
+    let mut state = TreeListViewState::new();
+    assert!(state.expand_all(&model));
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(state.visible_ids().collect::<Vec<_>>(), [0, 1, 3, 2, 3]);
+    assert_eq!(state.visible_len(), 7);
+
+    let markers = state
+        .projection()
+        .rows()
+        .iter()
+        .filter_map(|row| match row {
+            ProjectedRow::EmptyMarker(marker) => Some(*marker),
+            ProjectedRow::Node(_) => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[0].parent_index(), 2);
+    assert_eq!(markers[1].parent_index(), 5);
+}
+
+#[test]
+fn filtering_forces_empty_context_without_filtering_the_marker() {
+    let model = TestTree {
+        roots: vec![0, 1],
+        children: vec![Children::Empty, Children::Leaf],
+        revision: TreeRevision::INITIAL,
+    };
+    let query = TreeQuery::new().with_filter(
+        CountingMatch {
+            calls: Cell::new(0),
+        },
+        TreeFilterConfig::enabled(),
+        TreeRevision::INITIAL,
+    );
+    let mut state = TreeListViewState::new();
+
+    assert!(state.ensure_projection(&model, &query));
+    assert_eq!(query.filter().calls.get(), 2);
+    assert_eq!(state.visible_ids().collect::<Vec<_>>(), [0]);
+    assert_eq!(state.visible_len(), 2);
+    assert_eq!(
+        state.effective_expansion(0),
+        Some(TreeExpansionState::ForcedByFilter)
+    );
+    assert!(matches!(
+        state.projection().rows()[1],
+        ProjectedRow::EmptyMarker(_)
+    ));
+}
+
+#[test]
+fn recursive_expansion_includes_empty_branches() {
+    let model = TestTree {
+        roots: vec![0],
+        children: vec![Children::Loaded(vec![1]), Children::Empty],
+        revision: TreeRevision::INITIAL,
+    };
+    let query = TreeQuery::new();
+    let columns = columns();
+    let mut state = TreeListViewState::new();
+    assert!(state.select_by_id(&model, &query, 0));
+
+    assert_eq!(
+        state.handle_action(
+            &model,
+            &query,
+            &columns,
+            TreeAction::<()>::View(TreeViewAction::ToggleRecursive),
+        ),
+        TreeEvent::Changed
+    );
+    assert!(state.node_is_expanded(0, None));
+    assert!(state.node_is_expanded(1, Some(0)));
+    assert_eq!(state.visible_ids().collect::<Vec<_>>(), [0, 1]);
+    assert!(matches!(
+        state.projection().rows()[2],
+        ProjectedRow::EmptyMarker(_)
+    ));
 }
 
 #[test]

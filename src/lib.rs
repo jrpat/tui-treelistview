@@ -40,7 +40,7 @@ pub use model::{
     NoFilter, NoSort, TreeChildren, TreeFilter, TreeFilterConfig, TreeModel, TreeQuery,
     TreeRevision, TreeRootVisibility, TreeSelectionFallback, TreeSort,
 };
-pub use projection::{ProjectedNode, TreeProjection};
+pub use projection::{ProjectedEmptyMarker, ProjectedNode, ProjectedRow, TreeProjection};
 pub use state::{TreeHit, TreeHitRegion, TreeListViewSnapshot, TreeListViewState};
 pub use style::{TreeHorizontalScroll, TreeListViewStyle, TreeRowRendering, TreeScrollPolicy};
 pub use widget::TreeListView;

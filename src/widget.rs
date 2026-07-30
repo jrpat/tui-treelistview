@@ -1,10 +1,10 @@
 use ratatui::layout::{Constraint, Rect};
 use ratatui::prelude::Buffer;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, HighlightSpacing, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
-    Table, TableState, Widget,
+    Block, Cell, HighlightSpacing, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    StatefulWidget, Table, TableState, Widget,
 };
 use smallvec::SmallVec;
 
@@ -14,7 +14,7 @@ use crate::context::{
 };
 use crate::glyphs::{TreeGlyphs, TreeLabelRenderer};
 use crate::model::{TreeFilter, TreeModel, TreeQuery, TreeSort};
-use crate::projection::{ProjectedNode, TreeProjection};
+use crate::projection::{ProjectedRow, TreeProjection};
 use crate::state::TreeListViewState;
 use crate::state::hit::{ColumnHitBox, TreeHitMap};
 use crate::style::{TreeHorizontalScroll, TreeListViewStyle, TreeRowRendering};
@@ -73,40 +73,88 @@ where
         marks: impl Fn(T::Id) -> TreeMarkState,
     ) -> Vec<Row<'a>> {
         let start_index = rendered.start;
-        let nodes = &projection.nodes()[rendered];
-        let mut rows = Vec::with_capacity(nodes.len());
-        let mut tails = nodes.first().map_or_else(SmallVec::new, |node| {
-            Self::tail_stack_before(projection, *node)
+        let projected_rows = &projection.rows()[rendered];
+        let mut rows = Vec::with_capacity(projected_rows.len());
+        let mut tails = projected_rows.first().map_or_else(SmallVec::new, |row| {
+            Self::tail_stack_before(projection, *row)
         });
 
-        for (relative_index, node) in nodes.iter().enumerate() {
-            Self::update_tail_stack(&mut tails, *node);
+        for (relative_index, projected) in projected_rows.iter().copied().enumerate() {
+            Self::update_tail_stack(&mut tails, projected);
             let is_selected = selected == Some(start_index.saturating_add(relative_index));
-            let mark = marks(node.id());
-            let context = TreeRowContext {
-                level: node.level(),
-                is_tail_stack: &tails,
-                node: TreeRowNodeState {
-                    expansion: node.expansion(),
-                    mark,
-                    match_state: node.match_state(),
-                },
-                render: TreeRowRenderState {
-                    draw_lines,
-                    is_selected,
-                    selected_column,
-                },
-                line_style: self.style.line_style,
-            };
-            let tree_cell = self
-                .label
-                .cell(self.model, node.id(), &context, &self.glyphs);
-            let cells = self
-                .columns
-                .cells(self.model, node.id(), &context, tree_cell);
-            rows.push(Row::new(cells).style(self.row_style(node.match_state(), mark)));
+            match projected {
+                ProjectedRow::Node(node) => {
+                    let mark = marks(node.id());
+                    let context = TreeRowContext {
+                        level: node.level(),
+                        is_tail_stack: &tails,
+                        node: TreeRowNodeState {
+                            expansion: node.expansion(),
+                            mark,
+                            match_state: node.match_state(),
+                        },
+                        render: TreeRowRenderState {
+                            draw_lines,
+                            is_selected,
+                            selected_column,
+                        },
+                        line_style: self.style.line_style,
+                    };
+                    let tree_cell = self
+                        .label
+                        .cell(self.model, node.id(), &context, &self.glyphs);
+                    let cells = self
+                        .columns
+                        .cells(self.model, node.id(), &context, tree_cell);
+                    rows.push(Row::new(cells).style(self.row_style(node.match_state(), mark)));
+                }
+                ProjectedRow::EmptyMarker(_) => {
+                    let tree_cell = self.empty_marker_cell(projected.level(), &tails, draw_lines);
+                    let mut tree_cell = Some(tree_cell);
+                    let cells = (0..self.columns.column_count())
+                        .map(|column| {
+                            if column == self.columns.tree_column_index() {
+                                tree_cell.take().unwrap_or_default()
+                            } else {
+                                Cell::from("")
+                            }
+                        })
+                        .collect::<SmallVec<[Cell<'a>; 8]>>();
+                    rows.push(Row::new(cells).style(self.style.empty_marker_style));
+                }
+            }
         }
         rows
+    }
+
+    fn empty_marker_cell(&self, level: usize, tails: &[bool], draw_lines: bool) -> Cell<'a> {
+        let mut spans = SmallVec::<[Span<'a>; 16]>::with_capacity(tails.len().saturating_add(2));
+        if level > 0 {
+            if draw_lines {
+                let branch_level = level - 1;
+                for (tail_level, &is_last) in tails.iter().enumerate() {
+                    let glyph = if tail_level == branch_level {
+                        if is_last {
+                            self.glyphs.branch_last
+                        } else {
+                            self.glyphs.branch
+                        }
+                    } else if is_last {
+                        self.glyphs.indent
+                    } else {
+                        self.glyphs.vert
+                    };
+                    spans.push(Span::styled(glyph, self.style.line_style));
+                }
+            } else {
+                spans.extend((0..level).map(|_| Span::raw(self.glyphs.empty)));
+            }
+        }
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::raw(self.style.empty_marker_label));
+        Cell::from(Line::from(spans.into_vec()))
     }
 
     fn row_style(&self, match_state: TreeMatchState, mark: TreeMarkState) -> Style {
@@ -125,30 +173,30 @@ where
 
     fn tail_stack_before(
         projection: &TreeProjection<T::Id>,
-        node: ProjectedNode<T::Id>,
+        row: ProjectedRow<T::Id>,
     ) -> SmallVec<[bool; 32]> {
         let mut reversed = SmallVec::<[bool; 32]>::new();
-        let mut parent = node.parent_index();
+        let mut parent = row.parent_index();
         while let Some(parent_index) = parent {
-            let Some(parent_node) = projection.nodes().get(parent_index).copied() else {
+            let Some(parent_row) = projection.rows().get(parent_index).copied() else {
                 break;
             };
-            if parent_node.level() > 0 {
-                reversed.push(parent_node.is_last_sibling());
+            if parent_row.level() > 0 {
+                reversed.push(parent_row.is_last_sibling());
             }
-            parent = parent_node.parent_index();
+            parent = parent_row.parent_index();
         }
         reversed.reverse();
         reversed
     }
 
-    fn update_tail_stack(tails: &mut SmallVec<[bool; 32]>, node: ProjectedNode<T::Id>) {
-        if node.level() == 0 {
+    fn update_tail_stack(tails: &mut SmallVec<[bool; 32]>, row: ProjectedRow<T::Id>) {
+        if row.level() == 0 {
             tails.clear();
             return;
         }
-        tails.truncate(node.level().saturating_sub(1));
-        tails.push(node.is_last_sibling());
+        tails.truncate(row.level().saturating_sub(1));
+        tails.push(row.is_last_sibling());
     }
 
     fn table(&self, rows: Vec<Row<'a>>, widths: &[u16], header: Option<Row<'a>>) -> Table<'a> {
@@ -256,6 +304,21 @@ where
             state.draw_lines(),
             |id| state.mark_state_cached(id),
         );
+        let marker_overlays = row_window
+            .visible
+            .clone()
+            .filter(|index| {
+                matches!(
+                    state.projection().rows()[*index],
+                    ProjectedRow::EmptyMarker(_)
+                )
+            })
+            .filter_map(|index| {
+                rows.get(index.saturating_sub(row_window.rendered.start))
+                    .cloned()
+                    .map(|row| (index.saturating_sub(row_window.visible.start), row))
+            })
+            .collect::<Vec<_>>();
         let selected = state
             .selected_index()
             .and_then(|selected| row_window.rendered_index(selected));
@@ -275,6 +338,13 @@ where
                 &mut state.render_buffer,
                 &mut table_state,
             );
+            self.render_marker_overlays(
+                &mut state.render_buffer,
+                virtual_area,
+                header_height,
+                &layout.widths,
+                &marker_overlays,
+            );
             blit_horizontal(
                 &state.render_buffer,
                 buffer,
@@ -284,6 +354,13 @@ where
             );
         } else {
             StatefulWidget::render(table, layout.table, buffer, &mut table_state);
+            self.render_marker_overlays(
+                buffer,
+                layout.table,
+                header_height,
+                &layout.widths,
+                &marker_overlays,
+            );
         }
 
         render_scrollbars(
@@ -309,6 +386,37 @@ where
             selection_width,
             columns: column_boxes,
         };
+    }
+
+    fn render_marker_overlays(
+        &self,
+        buffer: &mut Buffer,
+        table_area: Rect,
+        header_height: u16,
+        widths: &[u16],
+        overlays: &[(usize, Row<'a>)],
+    ) {
+        for (relative_index, row) in overlays {
+            let y = table_area
+                .y
+                .saturating_add(header_height)
+                .saturating_add(u16::try_from(*relative_index).unwrap_or(u16::MAX));
+            if y >= table_area.y.saturating_add(table_area.height) {
+                continue;
+            }
+            let area = Rect {
+                y,
+                height: 1,
+                ..table_area
+            };
+            let constraints = widths.iter().copied().map(Constraint::Length);
+            let table = Table::new([row.clone()], constraints)
+                .style(Style::reset().patch(self.style.block_style))
+                .highlight_symbol(self.style.highlight_symbol)
+                .highlight_spacing(HighlightSpacing::Always)
+                .column_spacing(self.style.column_spacing);
+            StatefulWidget::render(table, area, buffer, &mut TableState::new());
+        }
     }
 
     fn resolve_layout(

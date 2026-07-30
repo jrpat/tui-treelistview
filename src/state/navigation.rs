@@ -31,37 +31,74 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
 
     /// Selects the first row.
     pub fn select_first(&mut self) -> bool {
-        self.select_index((!self.projection.is_empty()).then_some(0))
+        let first = self
+            .projection
+            .rows()
+            .iter()
+            .position(|row| row.node().is_some());
+        self.select_index(first)
     }
 
     /// Selects the last row.
     pub fn select_last(&mut self) -> bool {
-        self.select_index(
-            (!self.projection.is_empty()).then_some(self.projection.len().saturating_sub(1)),
-        )
+        let last = self
+            .projection
+            .rows()
+            .iter()
+            .rposition(|row| row.node().is_some());
+        self.select_index(last)
     }
 
     /// Selects the previous row, starting at the last row when nothing is selected.
     pub fn select_prev(&mut self) -> bool {
-        if self.projection.is_empty() {
-            return self.set_selection(None);
-        }
-        let index = self.selected_index().map_or_else(
-            || self.projection.len().saturating_sub(1),
-            |index| index.saturating_sub(1),
-        );
-        self.select_index(Some(index))
+        self.select_relative(-1)
     }
 
     /// Selects the next row, starting at the first row when nothing is selected.
     pub fn select_next(&mut self) -> bool {
+        self.select_relative(1)
+    }
+
+    /// Moves selection by a signed number of physical display rows, skipping non-node rows.
+    ///
+    /// The physical target is clamped to the projection. When it is not selectable, search
+    /// continues in the direction of movement and then falls back in the opposite direction.
+    pub fn select_relative(&mut self, delta: isize) -> bool {
         if self.projection.is_empty() {
             return self.set_selection(None);
         }
-        let index = self.selected_index().map_or(0, |index| {
-            index.saturating_add(1).min(self.projection.len() - 1)
-        });
-        self.select_index(Some(index))
+        let Some(current) = self.selected_index() else {
+            return if delta.is_negative() {
+                self.select_last()
+            } else {
+                self.select_first()
+            };
+        };
+        let target = current
+            .min(self.projection.len() - 1)
+            .saturating_add_signed(delta)
+            .min(self.projection.len() - 1);
+        let rows = self.projection.rows();
+        let target = if rows[target].node().is_some() {
+            Some(target)
+        } else if delta.is_negative() {
+            rows[..target]
+                .iter()
+                .rposition(|row| row.node().is_some())
+                .or_else(|| {
+                    rows[target.saturating_add(1)..]
+                        .iter()
+                        .position(|row| row.node().is_some())
+                        .map(|offset| target.saturating_add(1).saturating_add(offset))
+                })
+        } else {
+            rows[target.saturating_add(1)..]
+                .iter()
+                .position(|row| row.node().is_some())
+                .map(|offset| target.saturating_add(1).saturating_add(offset))
+                .or_else(|| rows[..target].iter().rposition(|row| row.node().is_some()))
+        };
+        target.is_some() && self.set_selection(target)
     }
 
     /// Selects the visible parent.
@@ -75,14 +112,16 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
         let Some(index) = self.selected_index() else {
             return false;
         };
-        let Some(parent) = self.projection.nodes().get(index).copied() else {
+        let Some(parent) = self.projection.rows().get(index).and_then(|row| row.node()) else {
             return false;
         };
         let child = self
             .projection
-            .nodes()
+            .rows()
             .get(index.saturating_add(1))
-            .filter(|candidate| candidate.level() == parent.level().saturating_add(1))
+            .filter(|candidate| {
+                candidate.node().is_some() && candidate.level() == parent.level().saturating_add(1)
+            })
             .map(|_| index.saturating_add(1));
         child.is_some() && self.set_selection(child)
     }
@@ -109,7 +148,10 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
     }
 
     pub fn visible_ids(&self) -> impl Iterator<Item = Id> + '_ {
-        self.projection.nodes().iter().map(|node| node.id())
+        self.projection
+            .rows()
+            .iter()
+            .filter_map(|row| row.node_id())
     }
 
     #[must_use]
@@ -265,10 +307,16 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
     }
 
     fn set_selection(&mut self, selected_row: Option<usize>) -> bool {
-        let selected_row = selected_row.filter(|&index| index < self.projection.len());
-        let selected = selected_row
-            .and_then(|index| self.projection.nodes().get(index))
-            .map(|node| node.id());
+        let (selected_row, selected) = match selected_row {
+            Some(index) if index >= self.projection.len() => (None, None),
+            Some(index) => {
+                let Some(node) = self.projection.rows()[index].node() else {
+                    return false;
+                };
+                (Some(index), Some(node.id()))
+            }
+            None => (None, None),
+        };
         let changed = self.selected != selected || self.selected_row != selected_row;
         self.selected = selected;
         self.selected_row = selected_row;

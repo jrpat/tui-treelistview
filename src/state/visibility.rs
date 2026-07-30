@@ -107,9 +107,10 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
         self.expanded.mutate(|expanded| {
             let mut changed = false;
             for node in TreeWalk::forest(model) {
-                if let TreeChildren::Loaded(children) = node.children
-                    && !children.is_empty()
-                {
+                if matches!(
+                    node.children,
+                    TreeChildren::Empty | TreeChildren::Loaded([_, ..])
+                ) {
                     changed |= expanded.insert(ExpansionPath::new(node.parent, node.id));
                 }
             }
@@ -157,8 +158,10 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
             for node in TreeWalk::subtree(model, parent, root) {
                 let path = ExpansionPath::new(node.parent, node.id);
                 if expand {
-                    if matches!(node.children, TreeChildren::Loaded(children) if !children.is_empty())
-                    {
+                    if matches!(
+                        node.children,
+                        TreeChildren::Empty | TreeChildren::Loaded([_, ..])
+                    ) {
                         changed |= expanded.insert(path);
                     }
                 } else {
@@ -207,20 +210,51 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
 
         let selected_row = match fallback {
             TreeSelectionFallback::Clear => None,
-            TreeSelectionFallback::Nearest | TreeSelectionFallback::ParentThenNearest => old_index
-                .and_then(|index| {
-                    let index = index.min(self.projection.len().saturating_sub(1));
-                    self.projection.nodes().get(index).map(|_| index)
-                }),
+            TreeSelectionFallback::Nearest | TreeSelectionFallback::ParentThenNearest => {
+                old_index.and_then(|index| self.nearest_node_index(index))
+            }
         };
         self.select_rebuilt_row(selected_row);
     }
 
     fn select_rebuilt_row(&mut self, selected_row: Option<usize>) {
-        self.selected = selected_row
-            .and_then(|index| self.projection.nodes().get(index))
-            .map(|node| node.id());
-        self.selected_row = selected_row;
+        let selected = selected_row
+            .and_then(|index| self.projection.rows().get(index))
+            .and_then(|row| row.node())
+            .map(ProjectedNode::id);
+        self.selected = selected;
+        self.selected_row = if selected.is_some() {
+            selected_row
+        } else {
+            None
+        };
+    }
+
+    fn nearest_node_index(&self, index: usize) -> Option<usize> {
+        if self.projection.is_empty() {
+            return None;
+        }
+        let target = index.min(self.projection.len() - 1);
+        if self.projection.rows()[target].node().is_some() {
+            return Some(target);
+        }
+        for distance in 1..self.projection.len() {
+            if let Some(before) = target.checked_sub(distance)
+                && self.projection.rows()[before].node().is_some()
+            {
+                return Some(before);
+            }
+            let after = target.saturating_add(distance);
+            if self
+                .projection
+                .rows()
+                .get(after)
+                .is_some_and(|row| row.node().is_some())
+            {
+                return Some(after);
+            }
+        }
+        None
     }
 
     fn clamp_offsets(&mut self) {

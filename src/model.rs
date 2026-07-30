@@ -12,6 +12,8 @@ static NEXT_QUERY_POLICY_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub enum TreeChildren<'a, Id> {
     /// The node is known to be a leaf.
     Leaf,
+    /// The node is a branch whose children loaded successfully and are known to be empty.
+    Empty,
     /// Children exist or may exist, but have not been loaded yet.
     Unloaded,
     /// Children are currently loading.
@@ -36,7 +38,7 @@ impl<'a, Id> TreeChildren<'a, Id> {
     pub const fn loaded_slice(self) -> &'a [Id] {
         match self {
             Self::Loaded(children) => children,
-            Self::Leaf | Self::Unloaded | Self::Loading => &[],
+            Self::Leaf | Self::Empty | Self::Unloaded | Self::Loading => &[],
         }
     }
 

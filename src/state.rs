@@ -232,8 +232,8 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
     pub(crate) fn selected_node(&self) -> Option<ProjectedNode<Id>> {
         let selected = self.selected?;
         self.selected_row
-            .and_then(|index| self.projection.nodes().get(index))
-            .copied()
+            .and_then(|index| self.projection.rows().get(index))
+            .and_then(|row| row.node())
             .filter(|node| node.id() == selected)
     }
 

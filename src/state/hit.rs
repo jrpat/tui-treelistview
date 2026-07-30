@@ -97,11 +97,15 @@ impl<Id: Copy + Eq + Hash> TreeListViewState<Id> {
         if row >= self.hit_map.range_end {
             return None;
         }
-        self.projection.nodes().get(row).map(|node| TreeHit::Row {
-            id: node.id(),
-            index: row,
-            column,
-        })
+        self.projection
+            .rows()
+            .get(row)
+            .and_then(|projected| projected.node_id())
+            .map(|id| TreeHit::Row {
+                id,
+                index: row,
+                column,
+            })
     }
 
     fn hit_column(&self, x: u16) -> Option<usize> {

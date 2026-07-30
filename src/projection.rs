@@ -80,6 +80,100 @@ impl<Id: Copy> ProjectedNode<Id> {
     }
 }
 
+/// A display-only row shown below an expanded empty branch.
+///
+/// The marker has no model ID. Its parent index identifies the particular projected
+/// occurrence to which it belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectedEmptyMarker<Id> {
+    parent: Id,
+    parent_index: usize,
+    level: usize,
+    is_last_sibling: bool,
+}
+
+impl<Id: Copy> ProjectedEmptyMarker<Id> {
+    /// Returns the model ID of the marker's container.
+    #[must_use]
+    pub const fn parent(self) -> Id {
+        self.parent
+    }
+
+    /// Returns the physical row index of the projected container occurrence.
+    #[must_use]
+    pub const fn parent_index(self) -> usize {
+        self.parent_index
+    }
+
+    /// Returns the marker's display-tree depth.
+    #[must_use]
+    pub const fn level(self) -> usize {
+        self.level
+    }
+
+    /// Returns whether this row is the last sibling.
+    #[must_use]
+    pub const fn is_last_sibling(self) -> bool {
+        self.is_last_sibling
+    }
+}
+
+/// A physical row in the visible tree projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectedRow<Id> {
+    /// A semantic model node.
+    Node(ProjectedNode<Id>),
+    /// A display-only marker below an expanded empty branch.
+    EmptyMarker(ProjectedEmptyMarker<Id>),
+}
+
+impl<Id: Copy> ProjectedRow<Id> {
+    /// Returns the semantic node represented by this row, if any.
+    #[must_use]
+    pub const fn node(self) -> Option<ProjectedNode<Id>> {
+        match self {
+            Self::Node(node) => Some(node),
+            Self::EmptyMarker(_) => None,
+        }
+    }
+
+    /// Returns the model ID represented by this row, if any.
+    #[must_use]
+    pub const fn node_id(self) -> Option<Id> {
+        match self {
+            Self::Node(node) => Some(node.id),
+            Self::EmptyMarker(_) => None,
+        }
+    }
+
+    /// Returns the row's display-tree depth.
+    #[must_use]
+    pub const fn level(self) -> usize {
+        match self {
+            Self::Node(node) => node.level,
+            Self::EmptyMarker(marker) => marker.level,
+        }
+    }
+
+    /// Returns the physical row index of the projected parent occurrence.
+    #[must_use]
+    pub const fn parent_index(self) -> Option<usize> {
+        match self {
+            Self::Node(node) => node.parent_index,
+            Self::EmptyMarker(marker) => Some(marker.parent_index),
+        }
+    }
+
+    /// Returns whether this row is the last sibling.
+    #[must_use]
+    pub const fn is_last_sibling(self) -> bool {
+        match self {
+            Self::Node(node) => node.is_last_sibling,
+            Self::EmptyMarker(marker) => marker.is_last_sibling,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProjectionStamp {
     model: TreeRevision,
@@ -107,7 +201,7 @@ impl PolicyStamp {
 
 /// A cached flat projection shared by navigation and rendering.
 pub struct TreeProjection<Id> {
-    nodes: Vec<ProjectedNode<Id>>,
+    rows: Vec<ProjectedRow<Id>>,
     index: FxHashMap<Id, usize>,
     filter_memo: FxHashMap<Id, bool>,
     direct_matches: FxHashSet<Id>,
@@ -117,7 +211,7 @@ pub struct TreeProjection<Id> {
 impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            nodes: Vec::with_capacity(capacity),
+            rows: Vec::with_capacity(capacity),
             index: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
             filter_memo: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
             direct_matches: FxHashSet::with_capacity_and_hasher(capacity, FxBuildHasher),
@@ -127,20 +221,20 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
 
     /// Returns rows in display order.
     #[must_use]
-    pub fn nodes(&self) -> &[ProjectedNode<Id>] {
-        &self.nodes
+    pub fn rows(&self) -> &[ProjectedRow<Id>] {
+        &self.rows
     }
 
     /// Returns the number of visible rows.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.nodes.len()
+        self.rows.len()
     }
 
     /// Returns `true` when the projection is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.rows.is_empty()
     }
 
     /// Возвращает индекс первого видимого вхождения узла.
@@ -153,8 +247,8 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
     #[must_use]
     pub fn get_by_id(&self, id: Id) -> Option<ProjectedNode<Id>> {
         self.index_of(id)
-            .and_then(|index| self.nodes.get(index))
-            .copied()
+            .and_then(|index| self.rows.get(index))
+            .and_then(|row| row.node())
     }
 
     pub(crate) fn is_current<T, F, S>(
@@ -181,7 +275,7 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
         S: TreeSort<T>,
         E: Fn(Option<Id>, Id) -> bool,
     {
-        self.nodes.clear();
+        self.rows.clear();
         self.index.clear();
         self.reserve(model.size_hint());
 
@@ -219,9 +313,10 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
             let children_state = model.children(frame.id);
             let mut visible_children = match children_state {
                 TreeChildren::Loaded(children) => self.visible_children(query, children),
-                TreeChildren::Leaf | TreeChildren::Unloaded | TreeChildren::Loading => {
-                    SmallVec::new()
-                }
+                TreeChildren::Leaf
+                | TreeChildren::Empty
+                | TreeChildren::Unloaded
+                | TreeChildren::Loading => SmallVec::new(),
             };
             Self::sort_ids(model, query.sort(), &mut visible_children);
 
@@ -230,7 +325,7 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
                 TreeChildren::Unloaded => TreeExpansionState::Unloaded,
                 TreeChildren::Loading => TreeExpansionState::Loading,
                 TreeChildren::Loaded(_) if visible_children.is_empty() => TreeExpansionState::Leaf,
-                TreeChildren::Loaded(_) => match query.filter_config() {
+                TreeChildren::Empty | TreeChildren::Loaded(_) => match query.filter_config() {
                     TreeFilterConfig::Enabled { auto_expand: true } => {
                         TreeExpansionState::ForcedByFilter
                     }
@@ -252,8 +347,8 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
                 TreeMatchState::Ancestor
             };
 
-            let index = self.nodes.len();
-            self.nodes.push(ProjectedNode {
+            let index = self.rows.len();
+            self.rows.push(ProjectedRow::Node(ProjectedNode {
                 id: frame.id,
                 parent: frame.parent,
                 parent_index: frame.parent_index,
@@ -262,17 +357,27 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
                 visible_child_count: visible_children.len(),
                 expansion,
                 match_state,
-            });
+            }));
             self.index.entry(frame.id).or_insert(index);
 
             if expansion.is_expanded() {
-                Self::push_children(
-                    &mut stack,
-                    &visible_children,
-                    Some(frame.id),
-                    Some(index),
-                    frame.level.saturating_add(1),
-                );
+                if matches!(children_state, TreeChildren::Empty) {
+                    self.rows
+                        .push(ProjectedRow::EmptyMarker(ProjectedEmptyMarker {
+                            parent: frame.id,
+                            parent_index: index,
+                            level: frame.level.saturating_add(1),
+                            is_last_sibling: true,
+                        }));
+                } else {
+                    Self::push_children(
+                        &mut stack,
+                        &visible_children,
+                        Some(frame.id),
+                        Some(index),
+                        frame.level.saturating_add(1),
+                    );
+                }
             }
         }
 
@@ -301,7 +406,7 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
         if hint == 0 {
             return;
         }
-        reserve_to(&mut self.nodes, hint);
+        reserve_to(&mut self.rows, hint);
         reserve_map_to(&mut self.index, hint);
         reserve_map_to(&mut self.filter_memo, hint);
         let extra = hint.saturating_sub(self.direct_matches.len());
@@ -358,7 +463,7 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
         let mut cursor = Some(index);
         let mut root_parent = None;
         while let Some(index) = cursor {
-            let node = self.nodes.get(index)?;
+            let node = self.rows.get(index)?.node()?;
             ids.push(node.id);
             cursor = node.parent_index;
             if cursor.is_none() {
@@ -384,11 +489,11 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
         if self.path_matches(first, path.root_parent, ids) {
             return Some(first);
         }
-        self.nodes[first + 1..]
+        self.rows[first + 1..]
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.id == id)
-            .find_map(|(offset, _)| {
+            .filter(|(_, row)| row.node_id() == Some(id))
+            .find_map(|(offset, _row)| {
                 let index = first + 1 + offset;
                 self.path_matches(index, path.root_parent, ids)
                     .then_some(index)
@@ -399,7 +504,10 @@ impl<Id: Copy + Eq + Hash> TreeProjection<Id> {
         let mut cursor = Some(index);
         let mut actual_root_parent = None;
         for &expected_id in ids.iter().rev() {
-            let Some(node) = cursor.and_then(|index| self.nodes.get(index)) else {
+            let Some(node) = cursor
+                .and_then(|index| self.rows.get(index))
+                .and_then(|row| row.node())
+            else {
                 return false;
             };
             if node.id != expected_id {
